@@ -20,7 +20,7 @@ Control a local coding agent from a private Telegram chat while the Windows lapt
    ```
 
 4. Paste the bot token at the masked prompt. The terminal will display the bot username and a randomly generated /pair command. Open your bot on the phone and send that exact pairing command.
-5. Send /help to see the available commands. Select a project or send a task directly.
+5. Send `/help` or `help` to see the complete command reference, or open Telegram's command menu by typing `/`. Select a project or send a task directly.
 
 ## Example conversation
 
@@ -40,15 +40,22 @@ What files did you change?
 | /projects | List directories under the workspace and its repo folder |
 | /project <path> | Select a project within D:\work; use /project . for the whole workspace |
 | /agent | Show the current agent and available providers |
-| /new | Clear the current project's conversation |
+| /usage | Read Codex account usage limits and reset times using the existing login |
+| /new or /reset | Start a new conversation for the selected agent and project |
+| /plan | Enable native Codex Plan mode (or `/plan <task>` to plan immediately) |
+| /execute, /default, /code | Return to execution mode (or include a task) |
+| /mode | Show the selected mode |
+| /answer | Answer a blocking planning question using text or option numbers |
 | /status | Show the active project, provider, task status, and queued task count |
 | /stop | Attempt to stop the current agent process and its children |
 | /restart | Automatically reload the bridge after the current task finishes |
-| /help | Display usage |
+| /help, /start | Display all commands with examples |
 
-Each agent and project has its own conversation ID, saved locally so follow-up messages can resume across restarts. Send additional prompts while a task runs to queue them in arrival order. The bot acknowledges each queued prompt with its position, stores it locally across restarts, and automatically starts the next task after the previous response. Each queued prompt uses the project and agent selected when it was received. `/stop` stops the current task and processing continues with the queue. The bot shows a typing indicator and updates a single status message every few seconds with elapsed time and recent Codex activity, including commentary, commands and exit codes, file changes, tool calls, searches and plan updates. The final response is sent separately. Stopping a task may leave changes that have already been applied.
+Each agent and project has its own conversation ID, saved locally so follow-up messages can resume across restarts. Send additional prompts while a task runs to queue them in arrival order. The bot acknowledges each queued prompt with its position, stores it locally across restarts, and automatically starts the next task after the previous response. Each queued prompt uses the project and agent selected when it was received. `/new` and `/reset` are also ordered in the queue, so prompts sent after them use a fresh conversation. You can also send `check usage`, `new conversation`, or `reset conversation` as plain text. `/stop` stops the current task and processing continues with the queue. The bot shows a typing indicator and updates a single status message every few seconds with elapsed time and recent Codex activity, including commentary, commands and exit codes, file changes, tool calls, searches and plan updates. The final response is sent separately. Stopping a task may leave changes that have already been applied.
 
 Agent responses use Telegram's native rich messages to display Markdown headings, bold and italic text, lists, code blocks, clickable links, and tables. If Telegram rejects a rich message, the bridge delivers the original response as plain text in smaller messages. Use a current Telegram app for rich-message rendering.
+
+Plan mode uses the Codex app-server's native collaboration mode with a read-only sandbox. Send `/plan` or `plan mode`, then your task. When Codex asks a question, reply with `/answer` followed by the answer or option number. Separate multiple answers with `|`. Send `/execute` to return to execution mode and continue the same conversation. Each queued prompt retains the mode selected when received.
 
 ## Running and configuration
 

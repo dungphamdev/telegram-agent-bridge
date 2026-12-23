@@ -2,6 +2,8 @@
 import { createInterface } from 'node:readline';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
+import { readCodexUsage, formatUsage } from './usage.mjs';
+import { runModeTurn } from './plan.mjs';
 
 export function findCodex() {
   if (process.env.CODEX_EXE) return process.env.CODEX_EXE;
@@ -49,7 +51,12 @@ export class CodexAgent {
     this.executable = executable;
   }
 
-  run({ cwd, prompt, session, onSession, onProgress = () => {} }) {
+  async usage(cwd) {
+    return formatUsage(await readCodexUsage(this.executable, cwd));
+  }
+
+  run({ cwd, prompt, session, mode = 'default', useAppServer, onQuestion, onSession, onProgress = () => {} }) {
+    if (mode === 'plan' || useAppServer) return runModeTurn(this.executable, { cwd, prompt, session, mode, onQuestion, onSession, onProgress, describeActivity });
     const args = ['-a', 'never', '-s', 'danger-full-access', '-C', cwd, 'exec'];
     if (session) args.push('resume', session);
     args.push('--json', '--skip-git-repo-check', '-');

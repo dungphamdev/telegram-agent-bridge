@@ -141,12 +141,66 @@ export async function drainTaskQueue(queue, save, execute, canContinue, onError)
   }
 }
 
+export function bridgeCommand(text) {
+  const value = text?.trim().toLowerCase();
+  if (value === 'help') return '/help';
+  if (/^restart (the )?(app|bridge)$/.test(value)) return '/restart';
+  if (/^(check(ing)? |show |view )?(codex )?usage( limits)?$/.test(value)) return '/usage';
+  if (/^(reset|new|start( a)? new|create( a)? new) (conversation|chat)$/.test(value)) return '/new';
+  if (/^(enable |enter |switch to )?plan mode$/.test(value)) return '/plan';
+  if (/^(enable |enter |switch to )?(default|execution|code) mode$/.test(value)) return '/execute';
+  return value?.startsWith('/') ? value.split(/\s+/)[0] : null;
+}
+
+const commandGroups = [
+  ['Projects and agents', [
+    ['projects', '', 'List available projects'],
+    ['project', ' <path>', 'Select a project (omit path to show current project)'],
+    ['agent', ' <name>', 'Select an agent (omit name to list agents)']
+  ]],
+  ['Conversations and usage', [
+    ['usage', '', 'Check usage limits and reset times'],
+    ['new', '', 'Start a new conversation'],
+    ['reset', '', 'Reset the current conversation']
+  ]],
+  ['Plan and execution', [
+    ['plan', ' [task]', 'Enable Plan mode or plan a task immediately'],
+    ['execute', ' [task]', 'Enable execution mode or execute a task immediately'],
+    ['default', ' [task]', 'Alias for execution mode'],
+    ['code', ' [task]', 'Alias for execution mode'],
+    ['mode', '', 'Show the selected mode'],
+    ['answer', ' <answer>', 'Answer a planning question (separate multiple answers with |)']
+  ]],
+  ['Task and bot controls', [
+    ['status', '', 'Show task, conversation, mode, and queue count'],
+    ['stop', '', 'Stop the current task'],
+    ['restart', '', 'Reload the bridge after the current task'],
+    ['start', '', 'Show this command reference'],
+    ['help', '', 'Show all commands']
+  ]]
+];
+
+export function telegramCommands() {
+  return commandGroups.flatMap(([, commands]) => commands.map(([command, , description]) => ({ command, description })));
+}
+
+export function commandHelp() {
+  return [
+    'Telegram Agent Bridge — Help',
+    'Send text to your agent. Additional tasks are queued automatically.',
+    ...commandGroups.map(([heading, commands]) => `${heading}\n${commands.map(([command, args, description]) => `/${command}${args} — ${description}`).join('\n')}`),
+    'Examples\n/project repo/data-masker\n/plan Add automatic detection\n/execute Implement the approved plan\n/answer 1 | Use SQLite',
+    'Plain-text shortcuts: help, check usage, new conversation, reset conversation, plan mode, execution mode, restart app.',
+    'First-time setup: /pair <code> (code displayed in the bridge console).'
+  ].join('\n\n');
+}
+
 async function main() {
   if (!token) throw new Error('Start with start.ps1 or set TELEGRAM_BOT_TOKEN.');
   const bot = await api('getMe');
   mkdirSync(stateDir, { recursive: true });
   const statePath = path.join(stateDir, `${bot.id}.json`);
-  const state = { owner: null, offset: undefined, project: '.', agent: 'codex', sessions: {}, queue: [] };
+  const state = { owner: null, offset: undefined, project: '.', agent: 'codex', sessions: {}, queue: [], mode: 'default', managedSessions: {} };
   try { Object.assign(state, JSON.parse(readFileSync(statePath, 'utf8'))); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   function save() {
@@ -158,6 +212,9 @@ async function main() {
   console.log(`Bot @${bot.username} | Workspace ${root}`);
   if (!state.owner) console.log(`Open the bot in Telegram and send /pair ${pairingCode}`);
   else console.log('Ready. Send /help from your paired Telegram account.');
+  const registerCommands = chat => api('setMyCommands', { scope: { type: 'chat', chat_id: chat }, commands: telegramCommands() })
+    .catch(error => console.error('Unable to update command menu:', error.message));
+  if (state.owner) await registerCommands(state.owner);
 
   let active = null;
   let closing = false;
@@ -191,15 +248,31 @@ async function main() {
   async function handle(update) {
     const message = update.message;
     const text = message?.text?.trim();
-    const isPrompt = message?.chat?.type === 'private' && message.from && !message.from.is_bot &&
-      state.owner && message.from.id === state.owner && text && !text.startsWith('/') && !/^restart (the )?(app|bridge)$/i.test(text);
+    const command = bridgeCommand(text);
+    const authorized = message?.chat?.type === 'private' && message.from && !message.from.is_bot &&
+      state.owner && message.from.id === state.owner;
+    const newConversation = command === '/new' || command === '/reset';
+    const isPrompt = text && !command;
+    const modeCommand = command === '/plan' || command === '/execute' || command === '/default' || command === '/code';
+    const modePrompt = modeCommand && text.startsWith('/') ? text.replace(/^\S+\s*/, '').trim() : '';
     // Persist queued prompts together with the Telegram checkpoint before acknowledging them.
     state.offset = update.update_id + 1;
-    if (isPrompt) {
+    if (authorized && modeCommand) {
+      state.mode = command === '/plan' ? 'plan' : 'default';
+      if (!modePrompt) {
+        save();
+        await safeSend(message.chat.id, state.mode === 'plan' ? 'Plan mode enabled. Send a task to investigate and plan.' : 'Execution mode enabled. Send a task to implement changes.');
+        return;
+      }
+    }
+    if (authorized && (isPrompt || newConversation || modePrompt)) {
       const queued = draining || state.queue.length > 0 || restartRequested;
-      state.queue.push({ chat: message.chat.id, prompt: text, project: state.project, agent: state.agent });
+      const task = { chat: message.chat.id, project: state.project, agent: state.agent, mode: state.mode };
+      if (newConversation) task.type = 'new';
+      else task.prompt = modePrompt || text;
+      state.queue.push(task);
       save();
-      if (queued) await safeSend(message.chat.id, `Task queued. Position: ${state.queue.length}.`);
+      if (queued) await safeSend(message.chat.id, `${newConversation ? 'New conversation' : 'Task'} queued. Position: ${state.queue.length}.`);
       drain();
       return;
     }
@@ -210,20 +283,43 @@ async function main() {
       if (text === `/pair ${pairingCode}`) {
         state.owner = message.from.id;
         save();
+        await registerCommands(chat);
         await send(chat, 'Paired successfully. Send /help for commands or send a task directly.');
       }
       return;
     }
     if (message.from.id !== state.owner) return;
     if (!text) return send(chat, 'Send a text message or command.');
-    const [command, ...rest] = text.split(/\s+/);
+    const [, ...rest] = text.split(/\s+/);
     const argument = rest.join(' ');
     const sessionKey = () => JSON.stringify([state.agent, state.project]);
     if (command === '/start' || command === '/help') {
-      return send(chat, 'Send any text to your coding agent.\n\n/projects — List workspace projects\n/project <path> — Select project (e.g. repo/data-masker)\n/agent — Show available agents\n/new — Start a fresh conversation in this project\n/status — Current task and project\n/stop — Stop the running task\n/restart — Reload the bridge');
+      return send(chat, commandHelp());
     }
     if (command === '/status') {
-      return send(chat, `Agent: ${state.agent}\nProject: ${state.project}\nStatus: ${active ? active.progress.status() : draining ? 'Starting task' : 'Idle'}\nQueued tasks: ${state.queue.length}`);
+      return send(chat, `Agent: ${state.agent}\nProject: ${state.project}\nMode: ${state.mode}\nConversation: ${state.sessions[sessionKey()] || 'New conversation'}\nStatus: ${active ? active.progress.status() : draining ? 'Starting task' : 'Idle'}\nQueued tasks: ${state.queue.length}`);
+    }
+    if (command === '/mode') return send(chat, `Current mode: ${state.mode}. Use /plan or /execute to switch.`);
+    if (command === '/answer') {
+      const pending = active?.pendingQuestion;
+      if (!pending) return send(chat, 'No question is waiting for an answer.');
+      const parts = argument.split('|').map(part => part.trim());
+      if (parts.length !== pending.questions.length || parts.some(part => !part)) return send(chat, `Provide ${pending.questions.length} answer(s), separated by |.`);
+      const answers = Object.fromEntries(pending.questions.map((question, index) => {
+        const choice = question.options?.[Number(parts[index]) - 1];
+        return [question.id, { answers: [choice?.label || parts[index]] }];
+      }));
+      active.pendingQuestion = null;
+      pending.answer(answers);
+      active.progress.update('Thinking');
+      return send(chat, 'Answer sent to Codex.');
+    }
+    if (command === '/usage') {
+      const provider = providers.get(state.agent);
+      if (!provider?.usage) return send(chat, 'Usage information is unavailable for this agent.');
+      await safeSend(chat, 'Checking usage limits...');
+      provider.usage(resolveProject(root, state.project)).then(report => safeSend(chat, report), error => safeSend(chat, error.message));
+      return;
     }
     if (command === '/stop') {
       if (!active) return send(chat, 'No task is running.');
@@ -267,21 +363,22 @@ async function main() {
       save();
       return send(chat, `Agent selected: ${state.agent}`);
     }
-    if (command === '/new') {
-      if (draining || state.queue.length) return send(chat, 'Wait for the running and queued tasks to finish before starting a new conversation.');
-      delete state.sessions[sessionKey()];
-      save();
-      return send(chat, 'A fresh conversation will start with your next message.');
-    }
-    if (command.startsWith('/')) return send(chat, 'Unknown command. Send /help.');
+    if (command?.startsWith('/')) return send(chat, 'Unknown command. Send /help.');
   }
 
-  async function executeTask({ chat, prompt, project, agent }) {
-    const cwd = resolveProject(root, project);
+  async function executeTask({ type, chat, prompt, project, agent, mode = 'default' }) {
     const key = JSON.stringify([agent, project]);
+    if (type === 'new') {
+      delete state.sessions[key];
+      delete state.managedSessions[key];
+      save();
+      await safeSend(chat, `A fresh conversation for ${agent} in ${project} will start with your next message.`);
+      return;
+    }
+    const cwd = resolveProject(root, project);
     const provider = providers.get(agent);
     if (!provider) throw new Error('Queued agent is no longer available.');
-    const context = `Working with ${provider.name} in ${cwd}`;
+    const context = `${mode === 'plan' ? 'Planning' : 'Working'} with ${provider.name} in ${cwd}`;
     const statusMessage = await api('sendMessage', { chat_id: chat, text: `${context}\nStarting agent...` });
     const progress = trackProgress(api, chat, statusMessage.message_id, context);
     if (closing) {
@@ -293,7 +390,15 @@ async function main() {
         cwd,
         prompt,
         session: state.sessions[key],
-        onSession: id => { state.sessions[key] = id; save(); },
+        mode,
+        useAppServer: state.managedSessions[key],
+        onSession: id => { state.sessions[key] = id; if (mode === 'plan') state.managedSessions[key] = true; save(); },
+        onQuestion: (questions, answer) => {
+          active.pendingQuestion = { questions, answer };
+          progress.update('Awaiting your answer');
+          const details = questions.map(question => `${question.question}\n${(question.options || []).map((option, index) => `${index + 1}. ${option.label}${option.description ? ` — ${option.description}` : ''}`).join('\n')}`).join('\n\n');
+          safeSend(chat, `${details}\n\nReply with /answer <answer>. For multiple questions, separate answers with |.`);
+        },
         onProgress: (phase, entry) => { if (!active?.stopped) progress.update(phase, entry); }
       });
     } catch (error) {

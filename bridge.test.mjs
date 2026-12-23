@@ -3,10 +3,87 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { splitMessage, resolveProject, sendAgentReply, trackProgress, drainTaskQueue } from './bridge.mjs';
+import { splitMessage, resolveProject, sendAgentReply, trackProgress, drainTaskQueue, bridgeCommand, commandHelp, telegramCommands } from './bridge.mjs';
 import { describeActivity } from './agents.mjs';
 import { restartExitCode, superviseBridge } from './supervisor.mjs';
 import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { readCodexUsage, formatUsage } from './usage.mjs';
+import { runModeTurn } from './plan.mjs';
+
+test('conversation management and usage shortcuts are recognized without intercepting general prompts', () => {
+  assert.equal(bridgeCommand('help'), '/help');
+  assert.equal(bridgeCommand('check Codex usage'), '/usage');
+  assert.equal(bridgeCommand('create a new conversation'), '/new');
+  assert.equal(bridgeCommand('reset chat'), '/new');
+  assert.equal(bridgeCommand('/reset'), '/reset');
+  assert.equal(bridgeCommand('plan mode'), '/plan');
+  assert.equal(bridgeCommand('execution mode'), '/execute');
+  assert.equal(bridgeCommand('Check usage of memory in this process'), null);
+});
+
+test('help and Telegram menu expose all supported commands with valid descriptions', () => {
+  const expected = ['projects', 'project', 'agent', 'usage', 'new', 'reset', 'plan', 'execute', 'default', 'code', 'mode', 'answer', 'status', 'stop', 'restart', 'start', 'help'];
+  const commands = telegramCommands();
+  assert.deepEqual(commands.map(entry => entry.command), expected);
+  for (const entry of commands) {
+    assert.match(entry.command, /^[a-z0-9_]{1,32}$/);
+    assert.ok(entry.description.length > 0 && entry.description.length <= 256);
+    assert.ok(commandHelp().includes(`/${entry.command}`));
+  }
+  assert.ok(commandHelp().includes('/pair <code>'));
+  assert.ok(commandHelp().length < 3900);
+});
+
+test('native plan mode uses read-only permissions and sends a planning answer to Codex', async () => {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const messages = [];
+  const emit = event => child.stdout.write(JSON.stringify(event) + '\n');
+  child.stdin.on('data', data => {
+    const message = JSON.parse(data.toString());
+    messages.push(message);
+    if (message.method === 'initialize') emit({ id: message.id, result: {} });
+    if (message.method === 'thread/resume') emit({ id: message.id, result: { thread: { id: 'thread' }, model: 'test-model' } });
+    if (message.method === 'turn/start') {
+      emit({ id: message.id, result: { turn: { id: 'turn' } } });
+      emit({ id: 99, method: 'item/tool/requestUserInput', params: { isBlocking: true, questions: [{ id: 'q', question: 'Which option?' }] } });
+    }
+    if (message.id === 99) {
+      emit({ method: 'item/completed', params: { threadId: 'thread', item: { id: 'plan', type: 'plan', text: 'Plan ready' } } });
+      emit({ method: 'turn/completed', params: { threadId: 'thread', turn: { status: 'completed' } } });
+    }
+  });
+  const run = runModeTurn('codex', { cwd: '.', prompt: 'Plan the task', session: 'thread', mode: 'plan',
+    onSession: () => {}, onProgress: () => {}, describeActivity,
+    onQuestion: (questions, answer) => answer({ [questions[0].id]: { answers: ['First'] } }) }, () => child);
+  assert.equal(await run.done, 'Plan ready');
+  assert.equal(messages.find(message => message.method === 'thread/resume').params.sandbox, 'read-only');
+  assert.equal(messages.find(message => message.method === 'turn/start').params.collaborationMode.mode, 'plan');
+  assert.deepEqual(messages.find(message => message.id === 99).result.answers.q.answers, ['First']);
+});
+
+test('usage reads native Codex account limits and formats the returned windows', async () => {
+  const child = new EventEmitter();
+  child.stdin = new PassThrough();
+  child.stdout = new PassThrough();
+  child.stderr = new PassThrough();
+  const messages = [];
+  child.stdin.on('data', data => {
+    const message = JSON.parse(data.toString());
+    messages.push(message.method);
+    if (message.id === 1) child.stdout.write(JSON.stringify({ id: 1, result: {} }) + '\n');
+    if (message.id === 2) child.stdout.write(JSON.stringify({ id: 2, result: {
+      rateLimits: { limitName: 'Codex', primary: { usedPercent: 20, windowDurationMins: 300 }, secondary: { usedPercent: 55, windowDurationMins: 10080 } }
+    } }) + '\n');
+  });
+  const result = await readCodexUsage('codex', '.', () => child);
+  assert.deepEqual(messages, ['initialize', 'initialized', 'account/rateLimits/read']);
+  assert.match(formatUsage(result), /5h: 80% remaining/);
+  assert.match(formatUsage(result), /7d: 45% remaining/);
+});
 
 test('queued prompts run sequentially, including prompts received during a task', async () => {
   const queue = ['first', 'second'];
