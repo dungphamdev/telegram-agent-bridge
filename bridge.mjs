@@ -62,6 +62,64 @@ export async function sendAgentReply(request, chat, markdown) {
   }
 }
 
+export function trackProgress(request, chat, messageId, context, onError = console.error) {
+  const started = Date.now();
+  let phase = 'Starting agent';
+  let lastText = '';
+  let pending = Promise.resolve();
+  let busy = false;
+  const entries = new Map();
+  let dirty = true;
+  let finished = false;
+  const safe = (method, payload) => request(method, payload).catch(error => onError(error.message));
+  const status = () => `${phase} (${Math.floor((Date.now() - started) / 1000)}s)`;
+  const edit = async () => {
+    const recent = [...entries.values()].map(entry => entry.text.length > 450 ? `${splitMessage(entry.text, 447)[0]}...` : entry.text);
+    const text = splitMessage(`${context}\n${status()}${recent.length ? `\n\n${recent.join('\n\n')}` : ''}`)[0];
+    if (text === lastText) return;
+    await safe('editMessageText', { chat_id: chat, message_id: messageId, text });
+    lastText = text;
+  };
+  let lastEdit = 0;
+  let displayedPhase = '';
+  const tick = () => {
+    if (busy || finished) return;
+    busy = true;
+    const updates = [safe('sendChatAction', { chat_id: chat, action: 'typing' })];
+    if (dirty || phase !== displayedPhase || Date.now() - lastEdit >= 12_000) {
+      dirty = false;
+      displayedPhase = phase;
+      lastEdit = Date.now();
+      updates.push(edit());
+    }
+    pending = Promise.all(updates).finally(() => { busy = false; });
+  };
+  tick();
+  const timer = setInterval(tick, 4000);
+  return {
+    status,
+    update(next, entry) {
+      if (finished) return;
+      phase = next;
+      if (entry?.id && entry.text) {
+        entries.set(entry.id, entry);
+        if (entries.size > 7) entries.delete(entries.keys().next().value);
+        dirty = true;
+      }
+    },
+    async finish(next, finalReply) {
+      finished = true;
+      clearInterval(timer);
+      await pending;
+      // JSONL may report commentary and the final answer using the same item type.
+      const last = [...entries.entries()].findLast(([, entry]) => entry.kind === 'message');
+      if (last && last[1].text === finalReply) entries.delete(last[0]);
+      phase = next;
+      await edit();
+    }
+  };
+}
+
 export function resolveProject(workspace, requested) {
   const target = realpathSync(path.resolve(workspace, requested));
   const relative = path.relative(workspace, target);
@@ -118,10 +176,11 @@ async function main() {
       return send(chat, 'Send any text to your coding agent.\n\n/projects — List workspace projects\n/project <path> — Select project (e.g. repo/data-masker)\n/agent — Show available agents\n/new — Start a fresh conversation in this project\n/status — Current task and project\n/stop — Stop the running task');
     }
     if (command === '/status') {
-      return send(chat, `Agent: ${state.agent}\nProject: ${state.project}\nStatus: ${active ? 'Working' : 'Idle'}`);
+      return send(chat, `Agent: ${state.agent}\nProject: ${state.project}\nStatus: ${active ? active.progress.status() : 'Idle'}`);
     }
     if (command === '/stop') {
       if (!active) return send(chat, 'No task is running.');
+      active.progress.update('Stopping');
       active.stop();
       return send(chat, 'Stopping the task...');
     }
@@ -165,20 +224,33 @@ async function main() {
     const cwd = resolveProject(root, state.project);
     const key = sessionKey();
     const provider = providers.get(state.agent);
-    await send(chat, `Working with ${provider.name} in ${cwd}...`);
-    active = provider.run({
-      cwd,
-      prompt: text,
-      session: state.sessions[key],
-      onSession: id => { state.sessions[key] = id; save(); }
-    });
+    const context = `Working with ${provider.name} in ${cwd}`;
+    const statusMessage = await api('sendMessage', { chat_id: chat, text: `${context}\nStarting agent...` });
+    const progress = trackProgress(api, chat, statusMessage.message_id, context);
+    try {
+      active = provider.run({
+        cwd,
+        prompt: text,
+        session: state.sessions[key],
+        onSession: id => { state.sessions[key] = id; save(); },
+        onProgress: (phase, entry) => { if (!active?.stopped) progress.update(phase, entry); }
+      });
+    } catch (error) {
+      await progress.finish('Failed');
+      throw error;
+    }
+    active.progress = progress;
     const run = active;
-    const heartbeat = setInterval(() => safeSend(chat, 'Still working. Use /status or /stop at any time.'), 90_000);
     run.done.then(
-      reply => sendAgentReply(api, chat, reply).catch(error => console.error(error.message)),
-      error => safeSend(chat, error.message)
+      async reply => {
+        await progress.finish(run.stopped ? 'Stopped' : 'Completed', reply);
+        await sendAgentReply(api, chat, reply).catch(error => console.error(error.message));
+      },
+      async error => {
+        await progress.finish(run.stopped ? 'Stopped' : 'Failed');
+        await safeSend(chat, run.stopped ? 'Task stopped.' : error.message);
+      }
     ).finally(() => {
-      clearInterval(heartbeat);
       if (active === run) active = null;
     });
   }

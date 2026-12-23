@@ -3,7 +3,43 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { splitMessage, resolveProject, sendAgentReply } from './bridge.mjs';
+import { splitMessage, resolveProject, sendAgentReply, trackProgress } from './bridge.mjs';
+import { describeActivity } from './agents.mjs';
+
+test('task feedback sends typing activity and edits one message through completion', async () => {
+  const calls = [];
+  const progress = trackProgress(async (method, payload) => calls.push({ method, payload }), 123, 456, 'Working');
+  progress.update('Running a command');
+  assert.match(progress.status(), /^Running a command \(\d+s\)$/);
+  await progress.finish('Completed');
+  assert.equal(calls[0].method, 'sendChatAction');
+  assert.ok(calls.slice(1).every(call => call.method === 'editMessageText' && call.payload.message_id === 456));
+  assert.match(calls.at(-1).payload.text, /Completed \(\d+s\)/);
+});
+
+test('Codex events expose commentary, command results, file changes and plan progress', () => {
+  const activity = (type, item) => describeActivity({ type, item: { id: 'item-1', ...item } });
+  assert.equal(activity('item.completed', { type: 'agent_message', text: 'Checking the tests.' }).entry.text, 'Checking the tests.');
+  assert.equal(activity('item.started', { type: 'command_execution', command: 'npm test' }).entry.text, 'Running: npm test');
+  assert.equal(activity('item.completed', { type: 'command_execution', command: 'npm test', exit_code: 1 }).entry.text, 'exit 1: npm test');
+  assert.match(activity('item.completed', { type: 'file_change', changes: [{ kind: 'update', path: 'app.js' }] }).entry.text, /update app.js/);
+  assert.match(activity('item.updated', { type: 'todo_list', items: [{ text: 'Run tests', completed: true }] }).entry.text, /\[x\] Run tests/);
+  assert.deepEqual(activity('item.completed', { type: 'reasoning', text: 'private reasoning' }), { phase: 'Thinking' });
+});
+
+test('progress retains recent activity, replaces running entries and omits the final reply', async () => {
+  const calls = [];
+  const progress = trackProgress(async (method, payload) => calls.push({ method, payload }), 123, 456, 'Working');
+  progress.update('Thinking', { id: 'comment', text: 'Checking the tests.', kind: 'message' });
+  progress.update('Running a command', { id: 'cmd', text: 'Running: npm test' });
+  progress.update('Thinking', { id: 'cmd', text: 'exit 0: npm test' });
+  progress.update('Preparing a response', { id: 'final', text: 'Everything passed.', kind: 'message' });
+  await progress.finish('Completed', 'Everything passed.');
+  const text = calls.at(-1).payload.text;
+  assert.match(text, /Checking the tests/);
+  assert.match(text, /exit 0: npm test/);
+  assert.doesNotMatch(text, /Running: npm test|Everything passed/);
+});
 
 test('long messages split without losing content or splitting emoji', () => {
   const original = 'a'.repeat(3899) + '😀' + '\n' + 'b'.repeat(5000);

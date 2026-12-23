@@ -9,6 +9,39 @@ export function findCodex() {
   return existsSync(installed) ? installed : 'codex';
 }
 
+export function describeActivity(event) {
+  const item = event.item;
+  if (!item || !['item.started', 'item.updated', 'item.completed'].includes(event.type)) return;
+  const complete = event.type === 'item.completed';
+  const detail = (phase, text, kind = 'activity') => ({ phase, entry: { id: item.id, text, kind } });
+  switch (item.type) {
+    case 'agent_message':
+      if (complete && item.text && item.phase !== 'final_answer') return detail('Thinking', item.text, 'message');
+      return;
+    case 'command_execution': {
+      const command = item.command || 'Command';
+      if (!complete) return detail('Running a command', `Running: ${command}`);
+      const result = item.exit_code == null ? (item.status || 'Finished') : `exit ${item.exit_code}`;
+      return detail('Thinking', `${result}: ${command}`);
+    }
+    case 'file_change': {
+      const files = (item.changes || []).map(change => `${change.kind || 'Edit'} ${change.path}`).join('\n');
+      const label = complete ? (item.status === 'failed' ? 'File update failed' : 'Files updated') : 'Updating files';
+      return detail(complete ? 'Thinking' : 'Updating files', `${label}\n${files}`.trim());
+    }
+    case 'mcp_tool_call':
+      return detail(complete ? 'Thinking' : 'Using a connected tool', `${complete ? item.status || 'Finished' : 'Calling'}: ${item.server || 'MCP'}/${item.tool || 'tool'}`);
+    case 'web_search':
+      return detail(complete ? 'Thinking' : 'Searching the web', `Search: ${item.query || 'Web'}`);
+    case 'todo_list': {
+      const tasks = (item.items || []).map(task => `${task.completed ? '[x]' : '[ ]'} ${task.text}`).join('\n');
+      return detail('Planning', `Plan\n${tasks}`.trim());
+    }
+    case 'reasoning':
+      return { phase: 'Thinking' };
+  }
+}
+
 export class CodexAgent {
   name = 'codex';
 
@@ -16,7 +49,7 @@ export class CodexAgent {
     this.executable = executable;
   }
 
-  run({ cwd, prompt, session, onSession }) {
+  run({ cwd, prompt, session, onSession, onProgress = () => {} }) {
     const args = ['-a', 'never', '-s', 'workspace-write', '-C', cwd, 'exec'];
     if (session) args.push('resume', session);
     args.push('--json', '--skip-git-repo-check', '-');
@@ -36,6 +69,9 @@ export class CodexAgent {
       let event;
       try { event = JSON.parse(line); } catch { return; }
       if (event.type === 'thread.started' && event.thread_id) onSession(event.thread_id);
+      if (event.type === 'turn.started') onProgress('Thinking');
+      const activity = describeActivity(event);
+      if (activity) onProgress(activity.phase, activity.entry);
       if (event.type === 'item.completed' && event.item?.type === 'agent_message') {
         final = event.item.text ?? final;
       }
@@ -58,6 +94,7 @@ export class CodexAgent {
 
     return {
       done,
+      get stopped() { return cancelled; },
       stop() {
         cancelled = true;
         if (!child.pid || child.exitCode !== null) return;

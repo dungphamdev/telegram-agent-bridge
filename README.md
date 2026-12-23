@@ -15,7 +15,7 @@ Control a local coding agent from a private Telegram chat while the Windows lapt
 3. Start the bridge from PowerShell.
 
    ```powershell
-   cd D:\work\telegram-agent-bridge
+   cd D:\work\repo\telegram-agent-bridge
    powershell -ExecutionPolicy Bypass -File .\start.ps1
    ```
 
@@ -45,7 +45,7 @@ What files did you change?
 | /stop | Attempt to stop the current agent process and its children |
 | /help | Display usage |
 
-Each agent and project has its own conversation ID, saved locally so follow-up messages can resume across restarts. Only one task runs at a time. The bot reports that it started, provides periodic progress notifications, and sends the final response. Stopping a task may leave changes that have already been applied.
+Each agent and project has its own conversation ID, saved locally so follow-up messages can resume across restarts. Only one task runs at a time. The bot shows a typing indicator and updates a single status message every few seconds with elapsed time and recent Codex activity, including commentary, commands and exit codes, file changes, tool calls, searches and plan updates. The final response is sent separately. Stopping a task may leave changes that have already been applied.
 
 Agent responses use Telegram's native rich messages to display Markdown headings, bold and italic text, lists, code blocks, clickable links, and tables. If Telegram rejects a rich message, the bridge delivers the original response as plain text in smaller messages. Use a current Telegram app for rich-message rendering.
 
@@ -66,7 +66,7 @@ The bridge is deliberately designed for private, single-user operation. Only the
 
 ## Adding providers
 
-The provider interface is in agents.mjs. Add a provider with a name and run({ cwd, prompt, session, onSession }) method returning { done, stop }. The done promise resolves to the answer and stop cancels the running task. Register it in the providers map in bridge.mjs. Claude Code can be integrated through that interface when its CLI is installed and configured.
+The provider interface is in agents.mjs. Add a provider with a name and run({ cwd, prompt, session, onSession, onProgress }) method returning { done, stop, stopped }. The done promise resolves to the answer, stop cancels the running task, and stopped indicates cancellation. Call onProgress with a short activity description and an optional entry containing id, text and kind. Reuse the entry ID to update an activity as it completes. Register the provider in the providers map in bridge.mjs. Claude Code can be integrated through that interface when its CLI is installed and configured.
 
 ## Verification
 
