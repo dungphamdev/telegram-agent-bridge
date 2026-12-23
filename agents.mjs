@@ -50,7 +50,7 @@ export class CodexAgent {
   }
 
   run({ cwd, prompt, session, onSession, onProgress = () => {} }) {
-    const args = ['-a', 'never', '-s', 'workspace-write', '-C', cwd, 'exec'];
+    const args = ['-a', 'never', '-s', 'danger-full-access', '-C', cwd, 'exec'];
     if (session) args.push('resume', session);
     args.push('--json', '--skip-git-repo-check', '-');
 

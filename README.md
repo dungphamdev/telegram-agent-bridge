@@ -41,11 +41,12 @@ What files did you change?
 | /project <path> | Select a project within D:\work; use /project . for the whole workspace |
 | /agent | Show the current agent and available providers |
 | /new | Clear the current project's conversation |
-| /status | Show the active project, provider, and task status |
+| /status | Show the active project, provider, task status, and queued task count |
 | /stop | Attempt to stop the current agent process and its children |
+| /restart | Automatically reload the bridge after the current task finishes |
 | /help | Display usage |
 
-Each agent and project has its own conversation ID, saved locally so follow-up messages can resume across restarts. Only one task runs at a time. The bot shows a typing indicator and updates a single status message every few seconds with elapsed time and recent Codex activity, including commentary, commands and exit codes, file changes, tool calls, searches and plan updates. The final response is sent separately. Stopping a task may leave changes that have already been applied.
+Each agent and project has its own conversation ID, saved locally so follow-up messages can resume across restarts. Send additional prompts while a task runs to queue them in arrival order. The bot acknowledges each queued prompt with its position, stores it locally across restarts, and automatically starts the next task after the previous response. Each queued prompt uses the project and agent selected when it was received. `/stop` stops the current task and processing continues with the queue. The bot shows a typing indicator and updates a single status message every few seconds with elapsed time and recent Codex activity, including commentary, commands and exit codes, file changes, tool calls, searches and plan updates. The final response is sent separately. Stopping a task may leave changes that have already been applied.
 
 Agent responses use Telegram's native rich messages to display Markdown headings, bold and italic text, lists, code blocks, clickable links, and tables. If Telegram rejects a rich message, the bridge delivers the original response as plain text in smaller messages. Use a current Telegram app for rich-message rendering.
 
@@ -53,14 +54,14 @@ Agent responses use Telegram's native rich messages to display Markdown headings
 
 Keep the terminal and laptop running with an internet connection. The phone can use any internet connection. Press Ctrl+C to stop the bridge. If the laptop sleeps, polling and agent work pause or stop depending on Windows behavior.
 
-The launcher prompts for the token each time. You can also supply TELEGRAM_BOT_TOKEN through your own environment or secret manager. The bot does not save the token or pass it into Codex's environment. Pairing and conversation IDs are stored in the ignored .state folder. To change the paired account, stop the bot and remove its specific numeric bot-ID JSON state file, then restart and pair again.
+The launcher prompts for the token each time it is started from PowerShell. Send `/restart` or `restart app` in Telegram to reload the bridge automatically with the existing token, pairing, and conversation sessions. The bot reports when it is ready again. You can also supply TELEGRAM_BOT_TOKEN through your own environment or secret manager. The bot does not save the token or pass it into Codex's environment. Pairing and conversation IDs are stored in the ignored .state folder. To change the paired account, stop the bot and remove its specific numeric bot-ID JSON state file, then restart and pair again.
 
 Optional environment variables:
 
 - CODEX_EXE — absolute path to a Codex executable. Defaults to the installed OpenAI Codex app binary or codex on PATH.
 - AGENT_WORKSPACE — override the workspace root (default D:\work).
 
-The bridge runs Codex with workspace-write sandboxing and approval policy never. Tasks requiring permissions outside the sandbox can fail. Existing Codex authentication and configuration are used. The bridge uses the installed CLI's explicit session IDs and passes message text through stdin.
+The bridge runs Codex with `danger-full-access` and approval policy `never`. Tasks have the filesystem and network access of the Windows account running the bridge and can execute without interactive approval. Existing Codex authentication and configuration are used. The bridge uses the installed CLI's explicit session IDs and passes message text through stdin.
 
 The bridge is deliberately designed for private, single-user operation. Only the paired account can run tasks. Keep control of that Telegram account and the bot token. Messages and responses go through Telegram and may contain workspace information; use the bot for material suitable for that channel.
 

@@ -3,8 +3,63 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
-import { splitMessage, resolveProject, sendAgentReply, trackProgress } from './bridge.mjs';
+import { splitMessage, resolveProject, sendAgentReply, trackProgress, drainTaskQueue } from './bridge.mjs';
 import { describeActivity } from './agents.mjs';
+import { restartExitCode, superviseBridge } from './supervisor.mjs';
+import { EventEmitter } from 'node:events';
+
+test('queued prompts run sequentially, including prompts received during a task', async () => {
+  const queue = ['first', 'second'];
+  const events = [];
+  await drainTaskQueue(queue, () => events.push(`save:${queue.join(',')}`), async task => {
+    events.push(`start:${task}`);
+    if (task === 'first') queue.push('third');
+    await Promise.resolve();
+    events.push(`end:${task}`);
+  }, () => true, () => assert.fail('Unexpected failure'));
+  assert.deepEqual(events, ['save:second', 'start:first', 'end:first', 'save:third', 'start:second', 'end:second', 'save:', 'start:third', 'end:third']);
+});
+
+test('failed queued tasks do not block later prompts and restart leaves pending tasks intact', async () => {
+  const queue = ['bad', 'next', 'pending'];
+  const events = [];
+  let restart = false;
+  await drainTaskQueue(queue, () => {}, async task => {
+    if (task === 'bad') throw new Error('failed');
+    events.push(task);
+    restart = true;
+  }, () => !restart, async task => events.push(`failed:${task}`));
+  assert.deepEqual(events, ['failed:bad', 'next']);
+  assert.deepEqual(queue, ['pending']);
+});
+
+test('supervisor relaunches the worker on restart and stops on normal exit', async () => {
+  const launches = [];
+  const exit = await superviseBridge('bridge.mjs', (exe, args, options) => {
+    launches.push({ exe, args, options });
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit('close', launches.length === 1 ? restartExitCode : 0));
+    return child;
+  });
+  assert.equal(exit, 0);
+  assert.deepEqual(launches.map(launch => launch.args), [
+    ['bridge.mjs', '--worker'],
+    ['bridge.mjs', '--worker', '--restarted']
+  ]);
+  assert.equal(launches[0].options.env, launches[1].options.env);
+});
+
+test('supervisor does not retry a failed worker', async () => {
+  let launches = 0;
+  const exit = await superviseBridge('bridge.mjs', () => {
+    launches++;
+    const child = new EventEmitter();
+    queueMicrotask(() => child.emit('close', 1));
+    return child;
+  });
+  assert.equal(exit, 1);
+  assert.equal(launches, 1);
+});
 
 test('task feedback sends typing activity and edits one message through completion', async () => {
   const calls = [];

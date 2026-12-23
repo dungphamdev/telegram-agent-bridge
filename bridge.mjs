@@ -4,6 +4,7 @@ import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { CodexAgent } from './agents.mjs';
+import { restartExitCode, superviseBridge } from './supervisor.mjs';
 
 const token = process.env.TELEGRAM_BOT_TOKEN;
 const root = realpathSync(process.env.AGENT_WORKSPACE || 'D:\\work');
@@ -11,14 +12,14 @@ const stateDir = fileURLToPath(new URL('./.state/', import.meta.url));
 const providers = new Map([['codex', new CodexAgent()]]);
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 
-async function api(method, payload = {}) {
+async function api(method, payload = {}, signal) {
   let response;
   try {
     response = await fetch(`https://api.telegram.org/bot${token}/${method}`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload),
-      signal: AbortSignal.timeout(method === 'getUpdates' ? 45_000 : 15_000)
+      signal: AbortSignal.any([AbortSignal.timeout(method === 'getUpdates' ? 45_000 : 15_000), ...(signal ? [signal] : [])])
     });
   } catch {
     throw new Error(`Telegram ${method} connection failed`);
@@ -130,12 +131,22 @@ export function resolveProject(workspace, requested) {
   return target;
 }
 
+export async function drainTaskQueue(queue, save, execute, canContinue, onError) {
+  while (canContinue() && queue.length) {
+    const task = queue.shift();
+    try { save(); }
+    catch (error) { queue.unshift(task); throw error; }
+    try { await execute(task); }
+    catch (error) { await onError(task, error); }
+  }
+}
+
 async function main() {
   if (!token) throw new Error('Start with start.ps1 or set TELEGRAM_BOT_TOKEN.');
   const bot = await api('getMe');
   mkdirSync(stateDir, { recursive: true });
   const statePath = path.join(stateDir, `${bot.id}.json`);
-  const state = { owner: null, offset: undefined, project: '.', agent: 'codex', sessions: {} };
+  const state = { owner: null, offset: undefined, project: '.', agent: 'codex', sessions: {}, queue: [] };
   try { Object.assign(state, JSON.parse(readFileSync(statePath, 'utf8'))); }
   catch (error) { if (error.code !== 'ENOENT') throw error; }
   function save() {
@@ -150,15 +161,51 @@ async function main() {
 
   let active = null;
   let closing = false;
+  let restartRequested = false;
+  let draining = false;
+  let polling;
+  const close = () => { closing = true; polling?.abort(); };
   const send = async (chat, text) => {
     for (const part of splitMessage(text)) await api('sendMessage', { chat_id: chat, text: part });
   };
   const safeSend = (chat, text) => send(chat, text).catch(error => console.error(error.message));
+  if (process.argv.includes('--restarted') && state.owner) {
+    await safeSend(state.owner, 'Bridge restarted successfully. Ready for your next task.');
+  }
 
-  async function handle(message) {
+  function drain() {
+    if (draining || closing || restartRequested || !state.queue.length) return;
+    draining = true;
+    let completed = false;
+    drainTaskQueue(state.queue, save, executeTask, () => !closing && !restartRequested,
+      async (task, error) => {
+        console.error('Task failed:', error.message);
+        await safeSend(task.chat, `Task failed: ${error.message}`);
+      }).then(() => { completed = true; }).catch(error => console.error('Queue failed:', error.message)).finally(() => {
+        draining = false;
+        if (restartRequested) close();
+        else if (completed) drain();
+      });
+  }
+
+  async function handle(update) {
+    const message = update.message;
+    const text = message?.text?.trim();
+    const isPrompt = message?.chat?.type === 'private' && message.from && !message.from.is_bot &&
+      state.owner && message.from.id === state.owner && text && !text.startsWith('/') && !/^restart (the )?(app|bridge)$/i.test(text);
+    // Persist queued prompts together with the Telegram checkpoint before acknowledging them.
+    state.offset = update.update_id + 1;
+    if (isPrompt) {
+      const queued = draining || state.queue.length > 0 || restartRequested;
+      state.queue.push({ chat: message.chat.id, prompt: text, project: state.project, agent: state.agent });
+      save();
+      if (queued) await safeSend(message.chat.id, `Task queued. Position: ${state.queue.length}.`);
+      drain();
+      return;
+    }
+    save();
     if (message?.chat?.type !== 'private' || !message.from || message.from.is_bot) return;
     const chat = message.chat.id;
-    const text = message.text?.trim();
     if (!state.owner) {
       if (text === `/pair ${pairingCode}`) {
         state.owner = message.from.id;
@@ -173,16 +220,23 @@ async function main() {
     const argument = rest.join(' ');
     const sessionKey = () => JSON.stringify([state.agent, state.project]);
     if (command === '/start' || command === '/help') {
-      return send(chat, 'Send any text to your coding agent.\n\n/projects — List workspace projects\n/project <path> — Select project (e.g. repo/data-masker)\n/agent — Show available agents\n/new — Start a fresh conversation in this project\n/status — Current task and project\n/stop — Stop the running task');
+      return send(chat, 'Send any text to your coding agent.\n\n/projects — List workspace projects\n/project <path> — Select project (e.g. repo/data-masker)\n/agent — Show available agents\n/new — Start a fresh conversation in this project\n/status — Current task and project\n/stop — Stop the running task\n/restart — Reload the bridge');
     }
     if (command === '/status') {
-      return send(chat, `Agent: ${state.agent}\nProject: ${state.project}\nStatus: ${active ? active.progress.status() : 'Idle'}`);
+      return send(chat, `Agent: ${state.agent}\nProject: ${state.project}\nStatus: ${active ? active.progress.status() : draining ? 'Starting task' : 'Idle'}\nQueued tasks: ${state.queue.length}`);
     }
     if (command === '/stop') {
       if (!active) return send(chat, 'No task is running.');
       active.progress.update('Stopping');
       active.stop();
       return send(chat, 'Stopping the task...');
+    }
+    if (command === '/restart' || /^restart (the )?(app|bridge)$/i.test(text)) {
+      restartRequested = true;
+      if (draining) return safeSend(chat, 'Restart queued. I will reload the bridge after the current task finishes.');
+      await safeSend(chat, 'Restarting the bridge...');
+      close();
+      return;
     }
     if (command === '/projects') {
       const names = [];
@@ -198,7 +252,6 @@ async function main() {
       }
       return send(chat, ['Available project paths:', '.', ...names].join('\n'));
     }
-    if (active) return send(chat, 'A task is running. Use /status or /stop, or wait for its response.');
     if (command === '/project') {
       if (!argument) return send(chat, `Current project: ${state.project}`);
       try {
@@ -215,22 +268,30 @@ async function main() {
       return send(chat, `Agent selected: ${state.agent}`);
     }
     if (command === '/new') {
+      if (draining || state.queue.length) return send(chat, 'Wait for the running and queued tasks to finish before starting a new conversation.');
       delete state.sessions[sessionKey()];
       save();
       return send(chat, 'A fresh conversation will start with your next message.');
     }
     if (command.startsWith('/')) return send(chat, 'Unknown command. Send /help.');
+  }
 
-    const cwd = resolveProject(root, state.project);
-    const key = sessionKey();
-    const provider = providers.get(state.agent);
+  async function executeTask({ chat, prompt, project, agent }) {
+    const cwd = resolveProject(root, project);
+    const key = JSON.stringify([agent, project]);
+    const provider = providers.get(agent);
+    if (!provider) throw new Error('Queued agent is no longer available.');
     const context = `Working with ${provider.name} in ${cwd}`;
     const statusMessage = await api('sendMessage', { chat_id: chat, text: `${context}\nStarting agent...` });
     const progress = trackProgress(api, chat, statusMessage.message_id, context);
+    if (closing) {
+      await progress.finish('Stopped');
+      return;
+    }
     try {
       active = provider.run({
         cwd,
-        prompt: text,
+        prompt,
         session: state.sessions[key],
         onSession: id => { state.sessions[key] = id; save(); },
         onProgress: (phase, entry) => { if (!active?.stopped) progress.update(phase, entry); }
@@ -241,7 +302,7 @@ async function main() {
     }
     active.progress = progress;
     const run = active;
-    run.done.then(
+    await run.done.then(
       async reply => {
         await progress.finish(run.stopped ? 'Stopped' : 'Completed', reply);
         await sendAgentReply(api, chat, reply).catch(error => console.error(error.message));
@@ -256,21 +317,21 @@ async function main() {
   }
 
   const shutdown = () => {
-    closing = true;
+    restartRequested = false;
+    close();
     active?.stop();
     console.log('Stopping bridge...');
   };
   process.once('SIGINT', shutdown);
   process.once('SIGTERM', shutdown);
+  drain();
   while (!closing) {
     try {
-      const updates = await api('getUpdates', { offset: state.offset, timeout: 25, allowed_updates: ['message'] });
+      polling = new AbortController();
+      const updates = await api('getUpdates', { offset: state.offset, timeout: 25, allowed_updates: ['message'] }, polling.signal);
       for (const update of updates) {
         if (closing) break;
-        // Checkpoint before dispatch to prevent re-running a coding task on restart.
-        state.offset = update.update_id + 1;
-        save();
-        try { await handle(update.message); }
+        try { await handle(update); }
         catch (error) {
           console.error('Update failed:', error.message);
           if (state.owner && update.message?.from?.id === state.owner) {
@@ -279,12 +340,16 @@ async function main() {
         }
       }
     } catch (error) {
-      console.error(error.message);
-      if (!closing) await delay(3000);
+      if (!closing) {
+        console.error(error.message);
+        await delay(3000);
+      }
     }
   }
+  if (restartRequested) process.exitCode = restartExitCode;
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  main().catch(error => { console.error(error.message); process.exitCode = 1; });
+  const run = process.argv.includes('--worker') ? main() : superviseBridge(fileURLToPath(import.meta.url)).then(code => { process.exitCode = code; });
+  run.catch(error => { console.error(error.message); process.exitCode = 1; });
 }
